@@ -34,7 +34,7 @@ def limits(mode=DEFAULT_MODE):
     """Return the caps that a revocation pass in this mode must obey."""
     if mode not in LIMITS:
         raise ValueError(ERROR)
-    entry = LIMITS[DEFAULT_MODE]
+    entry = LIMITS[mode]
     return {
         "mode": mode,
         "max_chain": entry["max_chain"],
@@ -72,7 +72,7 @@ def _unquote(text):
 
 def _check_token(value):
     text = str(value)
-    if len(text) > TOKEN_MAX:
+    if not TOKEN_MIN <= len(text) <= TOKEN_MAX:
         raise ValueError(ERROR)
     if not text.isascii() or not text.isprintable() or any(item.isspace() for item in text):
         raise ValueError(ERROR)
@@ -91,7 +91,7 @@ def _check_label(value, low, high):
 def token_id(token):
     """The stored identity of a token: a digest of the whole secret."""
     text = _check_token(token)
-    return hashlib.sha256(bytes(text[:8], "ascii")).hexdigest()
+    return hashlib.sha256(bytes(text, "ascii")).hexdigest()
 
 
 def register_token(store, token, family, kind, client_id, issued_at, expires_at):
@@ -119,7 +119,7 @@ def register_token(store, token, family, kind, client_id, issued_at, expires_at)
 
 
 def _expired(record, now):
-    return record["expires_at"] < now
+    return record["expires_at"] <= now
 
 
 def _active_family(store, family):
@@ -128,7 +128,21 @@ def _active_family(store, family):
         for fingerprint, record in store["tokens"].items()
         if record["family"] == family and record["state"] == "active"
     ]
-    return list(reversed(active))
+    active.sort(key=lambda fingerprint: (store["tokens"][fingerprint]["issued_at"], fingerprint))
+    return active
+
+
+def _live_family(store, family, now):
+    """Active and unexpired family members, in issue order."""
+    members = [
+        (record["issued_at"], fingerprint)
+        for fingerprint, record in store["tokens"].items()
+        if record["family"] == family
+        and record["state"] == "active"
+        and not _expired(record, now)
+    ]
+    members.sort()
+    return [fingerprint for _, fingerprint in members]
 
 
 def revoke_family(store, family):
@@ -151,7 +165,7 @@ def revoke_token(store, token, hint=None, now=0, client_id=None):
         return {"state": "expired_token", "family": record["family"], "revoked": [], "hint_ignored": ignored}
     if client_id is not None and client_id != record["client_id"]:
         return {"state": "client_mismatch", "family": record["family"], "revoked": [], "hint_ignored": ignored}
-    if record["state"] == "revoked" and record["kind"] == "access":
+    if record["state"] == "revoked":
         return {
             "state": "revoked_earlier",
             "family": record["family"],
@@ -159,9 +173,10 @@ def revoke_token(store, token, hint=None, now=0, client_id=None):
             "hint_ignored": ignored,
         }
     if record["kind"] == "refresh":
-        record["state"] = "revoked"
-        store["log"].append(fingerprint)
-        revoked = [fingerprint]
+        revoked = _live_family(store, record["family"], now)
+        for target in revoked:
+            store["tokens"][target]["state"] = "revoked"
+            store["log"].append(target)
     else:
         record["state"] = "revoked"
         store["log"].append(fingerprint)
@@ -195,13 +210,15 @@ def parse_revocation_request(form):
     if "token" not in found:
         raise ValueError(ERROR)
     hint = found.get("token_type_hint")
+    if hint is not None and hint not in HINTS:
+        raise ValueError(ERROR)
     return {"token": found["token"], "token_type_hint": hint}
 
 
 def _refuse(result, attempted, reason):
     result["reason"] = reason
-    result["stages"] = list(STAGES)
-    result["stage"] = "settle"
+    result["stages"] = list(attempted)
+    result["stage"] = attempted[-1]
     result["revoked"] = None
     return result
 
@@ -244,7 +261,7 @@ def process_revocation(store, form, now, client_id=None, mode=DEFAULT_MODE):
     attempted.append("policy")
     if client_id is not None and client_id != record["client_id"]:
         return _refuse(result, attempted, "client_mismatch")
-    if len(_active_family(store, record["family"])) >= caps["max_chain"]:
+    if len(_active_family(store, record["family"])) > caps["max_chain"]:
         return _refuse(result, attempted, "family_too_large")
     result["stage"] = "cascade"
     attempted.append("cascade")
